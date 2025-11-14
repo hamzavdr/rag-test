@@ -100,6 +100,17 @@ def ingest_pdf(
     print(f"Total text length: {text_len:,} characters")
     print(f"Estimated memory usage: ~{text_len / (1024*1024):.1f} MB")
 
+    # Create a mapping from character index to page number
+    char_to_page = {}
+    cum_len = 0
+    print("Creating character-to-page mapping...")
+    for page_num, page_text in pages:
+        page_len = len(page_text)
+        for i in range(page_len):
+            char_to_page[cum_len + i] = page_num + 1
+        cum_len += page_len
+    print("Mapping complete.")
+
     # 2) Estimate total windows
     print("\n" + "="*60)
     print("STEP 2: Calculating window count")
@@ -127,13 +138,16 @@ def ingest_pdf(
             for i, j, chunk_text in window_chunk:
                 ids.append(f"{doc_id}::{window_id}")
                 docs.append(chunk_text)
+                
+                start_page = char_to_page.get(i, 1)
+                end_page = char_to_page.get(j - 1, start_page)
                 metas.append({
                     "doc_id": doc_id,
                     "window_id": window_id,
                     "char_start": i,
                     "char_end": j,
-                    "page_start": 1,
-                    "page_end": max(1, len(pages)),
+                    "page_start": start_page,
+                    "page_end": end_page,
                 })
                 window_id += 1
             
@@ -195,26 +209,25 @@ def ingest_pdf(
 
 # ---------- main ----------
 def main():
+    ap = argparse.ArgumentParser(description="Ingest a guideline PDF into Chroma with progress bars")
+    ap.add_argument("--config", default="./config/config.yaml", help="Path to config.yaml")
+
     # Load YAML defaults (optional)
-    cfg_path = "./config/config.yaml"
+    args, _ = ap.parse_known_args()
     cfg = {}
-    if os.path.exists(cfg_path):
-        with open(cfg_path, "r") as f:
+    if os.path.exists(args.config):
+        with open(args.config, "r") as f:
             cfg = yaml.safe_load(f) or {}
     ingest_cfg = (cfg.get("ingest") or {})
-    default_pdf = ingest_cfg.get("pdf_path", "./guideline_documents/sa-phc-stg-2024-respiratory.pdf")
-    default_embed = ingest_cfg.get("embed_model", "sentence-transformers/all-MiniLM-L6-v2")
-    default_window = int(ingest_cfg.get("window_chars", 2200))
-    default_overlap = int(ingest_cfg.get("overlap_chars", 400))
 
-    ap = argparse.ArgumentParser(description="Ingest a guideline PDF into Chroma with progress bars")
-    ap.add_argument("--pdf", default=default_pdf, help="Path to PDF")
-    ap.add_argument("--doc-id", default=None, help="Optional; default derives from filename")
-    ap.add_argument("--db", default=os.getenv("CHROMA_DB_DIR", "./chroma_db"), help="Chroma persistent dir")
-    ap.add_argument("--collection", default="guidelines")
-    ap.add_argument("--embed-model", default=default_embed)
-    ap.add_argument("--window", type=int, default=default_window)
-    ap.add_argument("--overlap", type=int, default=default_overlap)
+    # Set up argument parser, using config values as defaults
+    ap.add_argument("--pdf", default=ingest_cfg.get("pdf_path"), help="Path to PDF")
+    ap.add_argument("--doc-id", default=ingest_cfg.get("doc_id"), help="Optional; default derives from filename")
+    ap.add_argument("--db", default=os.getenv("CHROMA_DB_DIR", ingest_cfg.get("db_path", "./chroma_db")), help="Chroma persistent dir")
+    ap.add_argument("--collection", default=ingest_cfg.get("collection", "guidelines"))
+    ap.add_argument("--embed-model", default=ingest_cfg.get("embed_model"))
+    ap.add_argument("--window", type=int, default=ingest_cfg.get("window_chars"))
+    ap.add_argument("--overlap", type=int, default=ingest_cfg.get("overlap_chars"))
     ap.add_argument("--batch-size", type=int, default=32, help="Embedding & write batch size")
     ap.add_argument("--num-workers", type=int, default=4, help="CPU threads for encoding")
     args = ap.parse_args()

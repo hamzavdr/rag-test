@@ -1,200 +1,127 @@
-import os, json, yaml, pathlib, streamlit as st
-from scripts.ingest_pdf import ingest_pdf
-from scripts.llm_helper import configure as configure_llm, openai_chat
-from scripts.rag_client import RAGClient, load_prompt, plan_queries, answer_with_context
-import os, pathlib
 import streamlit as st
-from scripts.ingest_pdf import ingest_pdf
-from scripts.rag_client import RAGClient
-from chromadb.config import Settings
 import chromadb
+from sentence_transformers import SentenceTransformer
+import openai
+import yaml
+import os
 from dotenv import load_dotenv
+from typing import List, Dict
 
-# --- Load config
-load_dotenv()
-CFG = yaml.safe_load(open("./config/config.yaml", "r"))
+# --- 1. Configuration Loading ---
+@st.cache_resource
+def load_config(config_path="./config/config.yaml"):
+    """Loads the configuration file."""
+    with open(config_path, "r") as f:
+        config = yaml.safe_load(f)
+    return config
 
-# Check for OpenAI API key
-openai_api_key = os.getenv("OPENAI_API_KEY")
-if not openai_api_key:
-    st.error("Error: OPENAI_API_KEY not found in environment variables. "
-             "Please ensure it's set correctly in your .env file or as a system environment variable.")
-    st.stop() # Stop the app if the key is missing
+config = load_config()
 
-DOC_ID = CFG["app"]["default_doc_id"]
-DB_PATH = os.getenv("CHROMA_DB_DIR", CFG["retrieval"]["db_path"])
+# --- 2. RAG Client ---
+class RagClient:
+    """A simple client for retrieving documents from a ChromaDB collection."""
+    def __init__(self, config: Dict):
+        self.db_path = os.getenv("CHROMA_DB_DIR", config["retrieval"]["db_path"])
+        self.collection_name = config["retrieval"]["collection"]
+        self.embed_model_name = config["retrieval"]["embed_model"]
+        self.k = config["retrieval"]["k"]
 
-# --- Configure LLM helper
-# Assuming configure_llm uses os.getenv("OPENAI_API_KEY") internally or the openai library picks it up.
-configure_llm(
-    model=CFG["openai"]["model"],
-    api_base=CFG["openai"]["api_base"],
-)
+        # Initialize Chroma client and collection
+        self.chroma_client = chromadb.PersistentClient(path=self.db_path)
+        self.collection = self.chroma_client.get_collection(name=self.collection_name)
 
-def _chroma_count(db_path: str, collection: str = "guidelines") -> int:
+        # Load the embedding model
+        self.embed_model = SentenceTransformer(self.embed_model_name)
+
+    def retrieve(self, query: str) -> List[str]:
+        """Embeds a query and retrieves the top-k most similar documents."""
+        query_embedding = self.embed_model.encode(query, convert_to_tensor=False).tolist()
+
+        results = self.collection.query(
+            query_embeddings=[query_embedding],
+            n_results=self.k
+        )
+        return results["documents"][0]
+
+@st.cache_resource
+def get_rag_client(config):
+    """Initializes and caches the RAG client."""
+    return RagClient(config)
+
+rag_client = get_rag_client(config)
+
+# --- 3. OpenAI Client and Chat Logic ---
+try:
+    # Load environment variables from .env file
+    load_dotenv()
+    openai.api_key = os.environ["OPENAI_API_KEY"]
+except KeyError:
+    st.error("`OPENAI_API_KEY` environment variable not set. Please set it to use the chatbot.")
+    st.stop()
+
+def get_openai_response(prompt: str):
+    """Calls the OpenAI API and returns the response."""
     try:
-        client = chromadb.PersistentClient(path=db_path, settings=Settings(anonymized_telemetry=False))
-        coll = client.get_or_create_collection(collection)
-        return coll.count()
-    except Exception:
-        return -1
+        response = openai.chat.completions.create(
+            model=config["openai"]["model"],
+            messages=[{"role": "user", "content": prompt}],
+            stream=True
+        )
+        return response
+    except Exception as e:
+        st.error(f"An error occurred with the OpenAI API: {e}")
+        return None
 
-# --- UI
-st.set_page_config(page_title=CFG["app"]["title"], layout="wide")
-st.title(CFG["app"]["title"])
-st.caption("Develop branch demo")
+# --- 4. Streamlit UI ---
+st.title(config.get("app", {}).get("title", "RAG Chatbot"))
 
-with st.sidebar:
-    st.header("Database Settings")
-    # --- Ensure store exists? (optional: call ingest on first run)
-    st.write(f"Vector DB: {DB_PATH}")
-    if not pathlib.Path(DB_PATH).exists():
-        st.warning("Vector store path not found. Ingest first via scripts/ingest_pdf.py")
-    doc_id = st.text_input("Guideline Document", value=DOC_ID)
+# Initialize chat history
+if "messages" not in st.session_state:
+    st.session_state.messages = []
 
-    st.header("Retrieval Settings")
-    k = st.number_input("Top-k", 1, 10, CFG["retrieval"]["k"])
-    above = st.number_input("Neighbors above", 0, 5, CFG["retrieval"]["above"])
-    below = st.number_input("Neighbors below", 0, 5, CFG["retrieval"]["below"])
+# Display chat messages from history on app rerun
+for message in st.session_state.messages:
+    with st.chat_message(message["role"]):
+        st.markdown(message["content"])
 
-note = st.text_area("Visit note", height=160, value="3-year-old with barky cough, hoarse voice, inspiratory stridor. Temp 38°C. No drooling.")
+# Accept user input
+if prompt := st.chat_input("What is your question?"):
+    # Add user message to chat history
+    st.session_state.messages.append({"role": "user", "content": prompt})
+    # Display user message in chat message container
+    with st.chat_message("user"):
+        st.markdown(prompt)
 
-# --- Load prompts
-planner_system = load_prompt(CFG["prompts"]["planner_system"])
-answer_system = load_prompt(CFG["prompts"]["answer_system"])
-answer_user_tmpl = load_prompt(CFG["prompts"]["answer_user_template"])
+    # --- RAG + OpenAI Logic ---
+    with st.chat_message("assistant"):
+        with st.spinner("Thinking..."):
+            # 1. Retrieve context using the RAG client
+            retrieved_docs = rag_client.retrieve(prompt)
+            context = "\n\n---\n\n".join(retrieved_docs)
 
-# --- Vectorise controls ---
-# st.subheader("📚 Vectorise guideline PDF into Chroma")
+            # 2. Construct the prompt for OpenAI
+            # For this basic example, we'll just prepend the context.
+            # A more advanced implementation would use the templates from config.
+            final_prompt = f"""
+            Based on the following context, please answer the user's question.
+            If the context does not contain the answer, say that you don't know.
 
-# # Defaults (tweak or wire from your config.yaml if you have one)
-# default_pdf = "./guideline_documents/respiratory-stg-2024.pdf"
-# default_doc_id = "SA_PHC_STG_2024_Respiratory"
-# db_path = os.getenv("CHROMA_DB_DIR", "./chroma_db")
+            CONTEXT:
+            {context}
 
-# with st.container(border=True):
-#     col1, col2 = st.columns([2, 1])
-#     with col1:
-#         pdf_path = st.text_input("PDF path", value=default_pdf, help="Path to the guideline PDF on this machine.")
-#         doc_id = st.text_input("Document ID", value=default_doc_id, help="Used as the key in the vector store.")
-#         window_chars = st.number_input("Window chars", min_value=500, max_value=8000, value=2200, step=100)
-#         overlap_chars = st.number_input("Overlap chars", min_value=0, max_value=4000, value=400, step=50)
-#     with col2:
-#         st.write(" ")
-#         st.write(" ")
-#         st.caption(f"Vector DB dir: `{db_path}`")
-#         current = _chroma_count(db_path)
-#         if current >= 0:
-#             st.info(f"Current vectors in `{db_path}`: **{current}**")
-#         else:
-#             st.warning("Vector DB not readable yet.")
+            QUESTION:
+            {prompt}
+            """
 
-#     run_vec = st.button("Vectorise", type="primary", use_container_width=True)
-#     if run_vec:
-#         # Validate paths
-#         if not pathlib.Path(pdf_path).exists():
-#             st.error(f"PDF not found at: {pdf_path}")
-#         else:
-#             pathlib.Path(db_path).mkdir(parents=True, exist_ok=True)
-#             with st.spinner("Ingesting PDF and building embeddings (CPU)…"):
-#                 try:
-#                     # Uses SentenceTransformers on CPU (as in your ingest script)
-#                     ingest_pdf(
-#                         pdf_path=pdf_path,
-#                         doc_id=doc_id,
-#                         db_path=db_path,
-#                         collection="guidelines",
-#                         window_chars=window_chars,
-#                         overlap_chars=overlap_chars,
-#                     )
-#                     after = _chroma_count(db_path)
-#                     if after >= 0:
-#                         st.success(f"Vectorisation complete. Collection now has **{after}** items.")
-#                     else:
-#                         st.success("Vectorisation complete.")
-#                 except Exception as e:
-#                     st.exception(e)
+            # 3. Get response from OpenAI
+            response_stream = get_openai_response(final_prompt)
+            if response_stream:
+                response = st.write_stream(response_stream)
+                st.session_state.messages.append({"role": "assistant", "content": response})
 
-if st.button("Generate plan", type="primary", use_container_width=True):
-    st.write("---")
-    st.subheader("🔍 Debug Info")
-    
-    # Show what we're querying with
-    st.write(f"**Doc ID being queried:** `{doc_id}`")
-    st.write(f"**DB Path:** `{DB_PATH}`")
-    st.write(f"**Collection:** `{CFG['retrieval']['collection']}`")
-    
-    # Initialize RAG client
-    rag = RAGClient(
-        db_path=DB_PATH,
-        collection=CFG["retrieval"]["collection"],
-        embed_model=CFG["retrieval"]["embed_model"],
-    )
-    
-    # Generate queries
-    queries = plan_queries(note, planner_system, openai_chat)
-    st.markdown("### Queries generated")
-    st.code(json.dumps({"queries": queries}, indent=2))
-
-    # Retrieve windows
-    windows, seen = [], set()
-    for q in queries:
-        st.write(f"Querying: `{q}`")
-        hits = rag.query(q, doc_id=doc_id, k=k)
-        st.write(f"  → Got {len(hits)} hits")
-        
-        for h in hits:
-            key = (h["metadata"]["doc_id"], h["metadata"]["window_id"])
-            if key in seen: 
-                st.write(f"  → Skipping duplicate window {key}")
-                continue
-            seen.add(key)
-            stitched = rag.stitch_neighbors(h, above=above, below=below, cap_words=CFG["retrieval"]["cap_words"])
-            if stitched:
-                windows.append({"text": stitched["text"], "pages": stitched["pages"], "q": q, "dist": h["distance"]})
-    
-    st.write(f"**Total unique windows retrieved:** {len(windows)}")
-    
-    # Sort and generate answer
-    windows.sort(key=lambda x: x["dist"])
-    if not windows:
-        st.error("❌ No context retrieved.")
-        st.info("Check the terminal/console for debug logs to see what's happening.")
-    else:
-        # Build and display the context that will be sent to LLM
-        context = "\n\n---\n\n".join([w["text"] for w in windows][:3])
-        pages = windows[0]["pages"]
-        
-        # Display retrieved context
-        st.markdown("---")
-        st.markdown("### 📄 Retrieved Context")
-        st.caption(f"Showing top 3 windows | Pages: {pages[0]}-{pages[1]}")
-        
-        # Show each window separately
-        for i, w in enumerate(windows[:3], 1):
-            with st.expander(f"Window {i} - Pages {w['pages'][0]}-{w['pages'][1]} (Distance: {w['dist']:.4f})", expanded=False):
-                st.caption(f"**Matched query:** `{w['q']}`")
-                st.text_area(
-                    f"Window {i} content",
-                    value=w["text"],
-                    height=300,
-                    disabled=True,
-                    label_visibility="collapsed"
-                )
-        
-        # Also show combined context
-        with st.expander("View combined context (sent to LLM)", expanded=False):
-            st.text_area(
-                "Combined context",
-                value=context,
-                height=400,
-                disabled=True,
-                label_visibility="collapsed"
-            )
-        
-        # Generate management plan
-        st.markdown("---")
-        st.markdown("### 💊 Management Plan")
-        with st.spinner("Generating plan..."):
-            plan = answer_with_context(note, context, pages, answer_system, answer_user_tmpl, openai_chat)
-        st.write(plan)
+st.sidebar.markdown("---")
+st.sidebar.markdown("**Debug Info**")
+st.sidebar.markdown(f"**Chroma DB:** `{rag_client.db_path}`")
+st.sidebar.markdown(f"**Collection:** `{rag_client.collection_name}`")
+st.sidebar.markdown(f"**Embedding Model:** `{rag_client.embed_model_name}`")
+st.sidebar.markdown(f"**OpenAI Model:** `{config['openai']['model']}`")

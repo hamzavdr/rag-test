@@ -1,10 +1,10 @@
 app:
-  title: "Clinical Decision Support MVP"
-  default_doc_id: "SA_PHC_STG_2024"
+  title: "RAG PDF Chatbot & Tutor"
+  default_doc_id: "Hundred_Page_ML_Book"
 
 retrieval:
   embed_model: "sentence-transformers/all-MiniLM-L6-v2"
-  collection: "guidelines"
+  collection: "documents"
   db_path: "./chroma_db"         # local path (override with env CHROMA_DB_DIR)
   k: 4
   above: 1
@@ -23,7 +23,9 @@ ingest:
   window_chars: 2200
   overlap_chars: 400
   doc_id: "SA_PHC_STG_2024"
-  pdf_path: "./guideline_documents/sa-phc-stg-2024.pdf"
+  pdf_path: "./documents/Andriy_Burkov_The_Hundred_Page_Machine_Learning_Book_2019.pdf"
+  db_path: "./chroma_db"
+  collection: "documents"
 
 ingest_json:
   # ---- Inputs ----
@@ -32,7 +34,7 @@ ingest_json:
 
   # ---- Chroma ----
   db_path: ./chroma_db
-  collection: guidelines
+  collection: documents
 
   # ---- Windowing ----
   window_chars: 2200
